@@ -54,10 +54,10 @@ header {
   border-radius: 6px; padding: 3px 7px; white-space: nowrap; flex-shrink: 0;
 }
 .ticker-wrap {
-  display: flex; align-items: center; gap: 6px; flex: 1; max-width: 240px;
+  display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; max-width: 240px;
 }
 .ticker-wrap input {
-  flex: 1; background: var(--bg3); border: 1px solid var(--border);
+  flex: 1; min-width: 0; background: var(--bg3); border: 1px solid var(--border);
   color: var(--text); border-radius: 8px; padding: 6px 10px;
   font-size: 14px; font-weight: 700; letter-spacing: 0.5px;
   outline: none; text-transform: uppercase;
