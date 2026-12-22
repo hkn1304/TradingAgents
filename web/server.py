@@ -29,6 +29,9 @@ POST /api/templates                   create template
 PUT  /api/templates/{template_id}     update template
 DELETE /api/templates/{template_id}   delete template
 
+POST /api/tradingview/webhook         TradingView alert → queue a full-pipeline run
+GET  /api/tradingview/alerts          integration status + recent alerts
+
 WS   /ws/{session_id}                 real-time stream of agent progress
 
 GET  /                                serves the 3-tab PWA (pwa/index.html)
@@ -48,7 +51,8 @@ from typing import Optional
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -74,6 +78,7 @@ from web.database import (
     template_get,
     template_list,
     template_delete,
+    tv_alert_list,
 )
 from web.stream import manager as ws_manager, set_loop
 from web.job_runner import (
@@ -84,6 +89,7 @@ from web.job_runner import (
 )
 from web.chat import chat as chat_handler
 from web.report_summarizer import get_or_build_summary, HORIZONS
+from web import tradingview
 
 logger = logging.getLogger(__name__)
 
@@ -532,6 +538,28 @@ def delete_template_route(template_id: str):
     if not template_get(template_id):
         raise HTTPException(404, detail="Template not found")
     template_delete(template_id)
+
+
+# ── /api/tradingview/* ─────────────────────────────────────────────────────────
+
+@app.post("/api/tradingview/webhook", status_code=202)
+async def tradingview_webhook(request: Request):
+    # Read the raw body: TradingView labels it text/plain or application/json
+    # depending on the message, so a Pydantic model would reject half of them.
+    body = await request.body()
+    try:
+        return await run_in_threadpool(tradingview.handle_webhook, body)
+    except tradingview.AlertError as exc:
+        logger.warning("TradingView alert rejected: %s", exc)
+        raise HTTPException(exc.status, detail=str(exc))
+
+
+@app.get("/api/tradingview/alerts")
+def tradingview_alerts(limit: int = 20):
+    return {
+        "settings": tradingview.public_status(),
+        "alerts":   tv_alert_list(limit=max(1, min(limit, 100))),
+    }
 
 
 # ── WebSocket /ws/{session_id} ─────────────────────────────────────────────────

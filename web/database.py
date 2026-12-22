@@ -105,6 +105,18 @@ def init_db() -> None:
             api_key  TEXT NOT NULL,
             PRIMARY KEY (user_id, provider)
         );
+
+        -- TradingView alerts received by the webhook (never stores the secret)
+        CREATE TABLE IF NOT EXISTS tv_alerts (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            received_at TEXT NOT NULL,
+            ticker      TEXT NOT NULL,
+            alert_json  TEXT NOT NULL,
+            status      TEXT NOT NULL,          -- 'queued' | 'skipped'
+            reason      TEXT,
+            session_id  TEXT REFERENCES sessions(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_tv_alerts ON tv_alerts(status, received_at);
         """)
 
 
@@ -358,3 +370,47 @@ def template_list(user_id: str = "default") -> list[dict]:
 def template_delete(template_id: str) -> None:
     with _conn() as con:
         con.execute("DELETE FROM templates WHERE id=?", (template_id,))
+
+
+# ── TradingView alerts ────────────────────────────────────────────────────────
+
+def tv_alert_add(
+    alert: dict,
+    status: str,
+    reason: str | None = None,
+    session_id: str | None = None,
+) -> None:
+    with _conn() as con:
+        con.execute(
+            """INSERT INTO tv_alerts
+               (received_at, ticker, alert_json, status, reason, session_id)
+               VALUES (?,?,?,?,?,?)""",
+            (_now(), alert["ticker"], json.dumps(alert), status, reason, session_id),
+        )
+
+
+def tv_alert_count_queued(since: str, ticker: str | None = None) -> int:
+    """Number of alerts that started a run since the given UTC ISO timestamp."""
+    sql, args = "SELECT COUNT(*) FROM tv_alerts WHERE status='queued' AND received_at>=?", [since]
+    if ticker:
+        sql += " AND ticker=?"
+        args.append(ticker)
+    with _conn() as con:
+        return con.execute(sql, args).fetchone()[0]
+
+
+def tv_alert_list(limit: int = 20) -> list[dict]:
+    with _conn() as con:
+        rows = con.execute(
+            """SELECT a.id, a.received_at, a.ticker, a.alert_json, a.status, a.reason,
+                      a.session_id, s.status AS session_status, s.final_rating
+               FROM tv_alerts a LEFT JOIN sessions s ON s.id = a.session_id
+               ORDER BY a.id DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["alert"] = json.loads(d.pop("alert_json"))
+        out.append(d)
+    return out

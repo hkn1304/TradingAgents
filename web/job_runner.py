@@ -419,7 +419,9 @@ def _execute(session_id: str, ticker: str, analysis_date: str,
         ticker=ticker,
         date=analysis_date,
     )
-    init_state = graph.propagator.create_initial_state(ticker, analysis_date)
+    init_state = graph.propagator.create_initial_state(
+        ticker, analysis_date, trigger_context=job_config.get("trigger_context", "")
+    )
     args = graph.propagator.get_graph_args()
 
     cancel_ev = register_cancel(session_id)
@@ -506,8 +508,12 @@ def _full_pipeline_worker() -> None:
                 selected_analysts = job["selected_analysts"],
                 job_config      = job["config"],
             )
-        except Exception:
+        except Exception as exc:
+            # e.g. the graph could not be built because an API key is missing.
+            # Without this the session would show "running" forever.
             logger.exception("Unhandled error in full pipeline worker")
+            session_set_status(session_id, "failed", error=str(exc))
+            ws_manager.broadcast_sync(session_id, {"type": "error", "message": str(exc)})
         finally:
             _full_queue.task_done()
 

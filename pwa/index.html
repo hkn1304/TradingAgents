@@ -732,6 +732,17 @@ nav.tab-bar {
       <div id="templates-list" style="font-size:12px;color:var(--muted)">Loading…</div>
     </div>
 
+    <!-- TradingView alerts card -->
+    <div class="card" id="tv-card">
+      <div class="card-title" style="margin-bottom:6px">TradingView Alerts</div>
+      <div class="template-sub" id="tv-status">Loading…</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0">
+        <button class="chart-btn" onclick="copyTvWebhookUrl(this)">Copy webhook URL</button>
+        <button class="chart-btn" onclick="copyTvPineScript(this)">Copy Pine script</button>
+      </div>
+      <div id="tv-alerts"></div>
+    </div>
+
     <!-- Queue / status banner (hidden until a job is active) -->
     <div class="card" id="analysis-banner-card" style="display:none">
       <div id="analysis-banner"></div>
@@ -2198,6 +2209,64 @@ async function applyTemplate(id) {
 
 function analysisOnVisible() {
   loadTemplates();
+  loadTvAlerts();
+}
+
+// ── TradingView alerts ────────────────────────────────────────────────────────
+
+const _TV_EVENTS = {
+  reject_upper: 'Turned down at channel top',
+  reject_lower: 'Turned up at channel bottom',
+  break_up:     'Broke above channel',
+  break_down:   'Broke below channel',
+};
+
+async function loadTvAlerts() {
+  try {
+    const d = await apiFetch('/api/tradingview/alerts?limit=10');
+    const s = d.settings;
+    $('tv-status').textContent = s.enabled
+      ? `On · ${s.runs_last_24h} of ${s.max_runs_per_day} runs used in the last 24 h · runs on ${_PROVIDER_LABELS[s.llm_provider] || s.llm_provider}`
+      : 'Off. Set TRADINGVIEW_WEBHOOK_SECRET (16+ characters) in .env, then restart the server.';
+    $('tv-alerts').innerHTML = d.alerts.map(a => {
+      const ran   = a.status === 'queued';
+      const price = a.alert.price === null ? '' : ' · ' + a.alert.price;
+      const state = !ran ? 'Skipped: ' + a.reason
+                  : a.final_rating || a.session_status || 'session deleted';
+      return `<div class="template-row">
+        <div class="template-info">
+          <div class="template-name">${escHtml(a.ticker)} · ${escHtml(_TV_EVENTS[a.alert.event] || a.alert.event)}${escHtml(price)}</div>
+          <div class="template-sub">${escHtml(fmtAge(a.received_at))} · ${escHtml(state)}</div>
+        </div>
+        ${ran && a.session_id ? `<button class="template-load-btn" onclick="loadAnalysisSession('${a.session_id}')">Open</button>` : ''}
+      </div>`;
+    }).join('');
+  } catch (_) {
+    $('tv-status').textContent = 'Could not load TradingView alerts.';
+  }
+}
+
+async function _copyWithFeedback(btn, text) {
+  const label = btn.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = label; }, 1500);
+  } catch (_) {
+    prompt('Copy this:', text);   // clipboard needs https or localhost
+  }
+}
+
+function copyTvWebhookUrl(btn) {
+  _copyWithFeedback(btn, API + '/api/tradingview/webhook');
+}
+
+async function copyTvPineScript(btn) {
+  try {
+    const r = await fetch(API + '/tradingview/tradingagents_channel.pine');
+    if (!r.ok) throw new Error(r.status);
+    await _copyWithFeedback(btn, await r.text());
+  } catch (e) { alert('Could not load the Pine script: ' + e.message); }
 }
 
 let _modelCatalog = {};
@@ -2301,6 +2370,7 @@ function init() {
   initAgentsTab();
   initAnalysisTab();
   loadModelOptions();
+  setInterval(() => { if (_activeTab === 'analysis') loadTvAlerts(); }, 30000);
   loadSessionHistory();
 
   // Register service worker

@@ -1,0 +1,197 @@
+//@version=6
+// TradingAgents Channel
+// Finds the best parallel channel through recent wick highs and lows, projects the
+// next target, and sends the setup to the TradingAgents app through one alert.
+//
+// The channel only uses swings that are already confirmed, so past signals do not
+// repaint. A swing needs "Swing strength" more bars before it counts.
+//
+// Alert setup: Condition = this indicator, "Any alert() function call".
+//              Webhook URL = https://<your address>/api/tradingview/webhook
+indicator("TradingAgents Channel", shorttitle = "TA Channel", overlay = true, max_lines_count = 50, max_labels_count = 50)
+
+int    pivotLen  = input.int(5, "Swing strength (bars each side)", minval = 2, maxval = 50)
+int    maxPivots = input.int(10, "Swings to consider", minval = 4, maxval = 20)
+int    minSpan   = input.int(20, "Minimum bars between anchor swings", minval = 5)
+float  tolAtr    = input.float(0.5, "Touch tolerance (x ATR)", minval = 0.05, step = 0.05)
+string secret    = input.string("", "Webhook secret", tooltip = "Same value as TRADINGVIEW_WEBHOOK_SECRET in the app's .env file. Leave the default empty if you share this script.")
+
+type Channel
+    float slope       // price change per bar
+    int   x0          // first anchor bar
+    float y0          // top line at x0
+    float height      // top line minus bottom line
+    float score
+
+method topAt(Channel this, int x) =>
+    this.y0 + this.slope * (x - this.x0)
+
+// Try every pair of swings on one side as anchors. The other line is the parallel
+// that just contains the opposite swings.
+fitSide(array<int> sideX, array<float> sideY, array<int> oppX, array<float> oppY, bool isHigh, float tol, float px) =>
+    Channel best = na
+    int n = sideX.size()
+    int m = oppX.size()
+    if n >= 2 and m >= 2
+        for i = 0 to n - 2
+            for j = i + 1 to n - 1
+                int   xi   = sideX.get(i)
+                int   span = sideX.get(j) - xi
+                if span >= minSpan
+                    float yi    = sideY.get(i)
+                    float slope = (sideY.get(j) - yi) / span
+                    int   touches = 0
+                    bool  ok = true
+                    for k = i to n - 1
+                        float lv = yi + slope * (sideX.get(k) - xi)
+                        float over = isHigh ? sideY.get(k) - lv : lv - sideY.get(k)
+                        if over > tol
+                            ok := false
+                        if math.abs(over) <= tol
+                            touches += 1
+                    if ok
+                        float height = 0.0
+                        for k = 0 to m - 1
+                            if oppX.get(k) >= xi - span
+                                float lv = yi + slope * (oppX.get(k) - xi)
+                                height := math.max(height, isHigh ? lv - oppY.get(k) : oppY.get(k) - lv)
+                        int opposite = 0
+                        for k = 0 to m - 1
+                            if oppX.get(k) >= xi - span
+                                float lv = yi + slope * (oppX.get(k) - xi)
+                                float dist = isHigh ? lv - oppY.get(k) : oppY.get(k) - lv
+                                if dist >= height - tol
+                                    opposite += 1
+                        float top    = (isHigh ? yi : yi + height) + slope * (bar_index - xi)
+                        bool  inside = px <= top + tol and px >= top - height - tol
+                        if height > 3 * tol and opposite >= 2 and inside
+                            float score = touches + opposite + math.min(span, 250) / 100.0
+                            if na(best) or score > best.score
+                                best := Channel.new(slope, xi, isHigh ? yi : yi + height, height, score)
+    best
+
+var array<int>   hx = array.new<int>()
+var array<float> hy = array.new<float>()
+var array<int>   lx = array.new<int>()
+var array<float> ly = array.new<float>()
+var Channel ch = na
+var bool broken      = false
+var bool armedTop    = false
+var bool armedBottom = false
+var bool topDone     = false  // this touch already fired; reset at mid-channel
+var bool bottomDone  = false
+var string lastEvent = ""
+var float target       = na
+var float invalidation = na
+
+float atr = ta.atr(14)
+float tol = atr * tolAtr
+float ph  = ta.pivothigh(high, pivotLen, pivotLen)
+float pl  = ta.pivotlow(low, pivotLen, pivotLen)
+
+if not na(ph)
+    hx.push(bar_index - pivotLen)
+    hy.push(ph)
+    if hx.size() > maxPivots
+        hx.shift()
+        hy.shift()
+if not na(pl)
+    lx.push(bar_index - pivotLen)
+    ly.push(pl)
+    if lx.size() > maxPivots
+        lx.shift()
+        ly.shift()
+
+// ── Refit when a new swing is confirmed ──────────────────────────────────────
+if barstate.isconfirmed and (not na(ph) or not na(pl)) and not na(tol)
+    Channel a = fitSide(hx, hy, lx, ly, true, tol, close)
+    Channel b = fitSide(lx, ly, hx, hy, false, tol, close)
+    Channel best = na(a) ? b : na(b) ? a : a.score >= b.score ? a : b
+    if not na(best)
+        ch := best
+        broken := false
+        // The swing that completed the channel may itself be the touch to act on
+        float topThen = ch.topAt(bar_index - pivotLen)
+        armedTop    := not na(ph) and ph >= topThen - tol
+        armedBottom := not na(pl) and pl <= topThen - ch.height + tol
+
+float upper = na(ch) or broken ? na : ch.topAt(bar_index)
+float lower = na(upper) ? na : upper - ch.height
+
+// ── Events (evaluated on closed bars only) ───────────────────────────────────
+string event = ""
+if barstate.isconfirmed and not na(upper)
+    float middle = upper - ch.height / 2
+    if close < middle
+        topDone := false
+    if close > middle
+        bottomDone := false
+    if high >= upper - tol
+        armedTop := true
+    if low <= lower + tol
+        armedBottom := true
+
+    if close > upper + tol
+        event        := "break_up"
+        target       := upper + ch.height
+        invalidation := upper - tol
+    else if close < lower - tol
+        event        := "break_down"
+        target       := lower - ch.height
+        invalidation := lower + tol
+    else if armedTop and not topDone and close < upper - tol
+        armedTop     := false
+        topDone      := true
+        event        := "reject_upper"
+        target       := lower
+        invalidation := upper + tol
+    else if armedBottom and not bottomDone and close > lower + tol
+        armedBottom  := false
+        bottomDone   := true
+        event        := "reject_lower"
+        target       := upper
+        invalidation := lower - tol
+
+    if event != ""
+        lastEvent := event
+    if event == "break_up" or event == "break_down"
+        broken := true
+
+num(float x) =>
+    na(x) ? "null" : str.tostring(x, format.mintick)
+
+if event != ""
+    alert('{"secret":"' + secret + '","symbol":"' + syminfo.prefix + ':' + syminfo.ticker + '","interval":"' + timeframe.period + '","event":"' + event + '","price":' + num(close) + ',"upper":' + num(upper) + ',"lower":' + num(lower) + ',"target":' + num(target) + ',"invalidation":' + num(invalidation) + '}', alert.freq_once_per_bar_close)
+
+// ── Drawing (latest channel only) ────────────────────────────────────────────
+var line  topLine    = na
+var line  bottomLine = na
+var line  arrow      = na
+var label targetTag  = na
+
+if barstate.islast and not na(ch)
+    int   x1 = math.max(ch.x0, bar_index - 4900)
+    int   x2 = bar_index + 40
+    color c  = broken ? color.new(color.gray, 30) : color.white
+    line.delete(topLine)
+    line.delete(bottomLine)
+    line.delete(arrow)
+    label.delete(targetTag)
+    topLine    := line.new(x1, ch.topAt(x1), x2, ch.topAt(x2), color = c, width = 2)
+    bottomLine := line.new(x1, ch.topAt(x1) - ch.height, x2, ch.topAt(x2) - ch.height, color = c, width = 2)
+    if lastEvent != ""
+        bool  down = lastEvent == "reject_upper" or lastEvent == "break_down"
+        color t    = down ? color.red : color.green
+        arrow     := line.new(bar_index, close, bar_index + 25, target, color = t, width = 2, style = line.style_arrow_right)
+        targetTag := label.new(bar_index + 25, target, "Target " + str.tostring(target, format.mintick) + "\nInvalid " + (down ? "above " : "below ") + str.tostring(invalidation, format.mintick), color = color.new(t, 20), textcolor = color.white, style = down ? label.style_label_up : label.style_label_down)
+
+plotshape(event == "reject_upper", "Turned down at top", shape.triangledown, location.abovebar, color.orange, size = size.tiny)
+plotshape(event == "reject_lower", "Turned up at bottom", shape.triangleup, location.belowbar, color.aqua, size = size.tiny)
+plotshape(event == "break_up", "Broke above", shape.labelup, location.belowbar, color.green, size = size.tiny)
+plotshape(event == "break_down", "Broke below", shape.labeldown, location.abovebar, color.red, size = size.tiny)
+
+// Shown in the Data Window
+plot(upper, "Channel top", color.white, display = display.data_window)
+plot(lower, "Channel bottom", color.white, display = display.data_window)
+plot(target, "Target", color.white, display = display.data_window)
+plot(invalidation, "Invalidation", color.white, display = display.data_window)

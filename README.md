@@ -220,6 +220,33 @@ print(decision)
 
 See `tradingagents/default_config.py` for all configuration options.
 
+## TradingView Alerts (web app)
+
+A TradingView alert can start a full analysis in the web app. The bundled indicator
+`pwa/tradingview/tradingagents_channel.pine` draws a trend channel through recent wick
+highs and lows, projects a target, and sends the setup with the alert. The Market
+Analyst then checks that setup against its own data.
+
+Webhook alerts need a paid TradingView plan with two-factor authentication, and the
+server must be reachable over HTTPS (for example through ngrok).
+
+1. In `.env`, set `TRADINGVIEW_WEBHOOK_SECRET` to a random value of 16+ characters and
+   `TRADINGVIEW_LLM_PROVIDER` to the provider you have a key for. Restart the server.
+2. In the app's Analysis tab, press **Copy Pine script**, paste it into TradingView's
+   Pine Editor, and add it to your chart. Enter the same secret in the indicator settings.
+3. Create an alert on the indicator with the condition **Any alert() function call** and
+   paste the address from **Copy webhook URL**.
+
+Any other TradingView alert works too, with this as its message:
+
+```json
+{"secret": "your-secret", "symbol": "{{exchange}}:{{ticker}}", "interval": "{{interval}}", "event": "my alert", "price": {{close}}}
+```
+
+Each accepted alert is a paid LLM run. By default a symbol runs at most once per hour and
+all symbols together at most 5 times per 24 hours; see `.env.example` to change this. The
+indicator finds chart geometry. Its signals have not been tested for profitability.
+
 ## Persistence and Recovery
 
 TradingAgents persists two kinds of state across runs.
