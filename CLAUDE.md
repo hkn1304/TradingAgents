@@ -21,7 +21,20 @@ that fetches OHLCV must follow the same rule.
   uses XAGUSD/XAUUSD. `_xm_symbol()` in web/mt5_broker.py probes MT5 live and
   caches whichever name exists — never hardcode a symbol map lookup.
 
+### Trading safety rules
+- Automatic code may only close or modify positions with `Position.managed`
+  (opened by this app, magic `APP_MAGIC`). Manual trades are the user's.
+- No order without a stop loss. Size with `MT5Broker.loss_per_lot()`, which asks
+  MT5: one lot is 5000 oz of silver, 100 oz of gold, 1 share. Never `risk / distance`.
+- Compare position times with the broker's tick time (`position_age_hours`), not
+  the PC clock or UTC.
+- Demo and real share `web/trades.db`; key per-account data by `AccountInfo.key`.
+- Never return MT5 passwords from an endpoint. `tests/test_trading_safety.py`
+  covers these rules; keep it passing.
+
 ## Conventions
+- `APP_PASSWORD` in `.env` (12+ characters) protects the whole app. Without it the
+  app answers only to a browser on the same PC, so `trade.hmkh.uk` shows a notice.
 - MT5 credentials live in `.env` (gitignored): `MT5_LOGIN/PASSWORD/SERVER`
   (demo) and `MT5_REAL_LOGIN/PASSWORD/SERVER` (XM Global real).
 - Server start: `uv run python api_server.py` (port 8000). Restarts sometimes

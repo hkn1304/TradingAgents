@@ -19,6 +19,10 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+# Stamped on every order this app places. Automatic closing and stop moves only
+# touch positions that carry it, never trades opened by hand.
+APP_MAGIC = 20250101
+
 try:
     import MetaTrader5 as mt5
     _MT5_AVAILABLE = True
@@ -43,6 +47,11 @@ class AccountInfo:
     currency:    str
     profit:      float
 
+    @property
+    def key(self) -> str:
+        """Tells accounts apart in stored data (demo and real share one database)."""
+        return f"{self.login}@{self.server}"
+
 
 @dataclass
 class Position:
@@ -58,6 +67,12 @@ class Position:
     profit:           float
     comment:          str
     open_time:        str
+    magic:            int = 0
+
+    @property
+    def managed(self) -> bool:
+        """True when this app opened the position."""
+        return self.magic == APP_MAGIC
 
 
 @dataclass
@@ -66,6 +81,18 @@ class OrderResult:
     ticket:  Optional[int]
     retcode: int
     comment: str
+    price:   Optional[float] = None
+
+
+@dataclass
+class Quote:
+    bid:           float
+    ask:           float
+    digits:        int
+    min_stop_dist: float   # closest stop the broker accepts, as a price distance
+    volume_min:    float
+    volume_max:    float
+    volume_step:   float
 
 
 def _best_filling_mode(symbol_info):
@@ -253,10 +280,11 @@ class MT5Broker:
 
     # ── Positions ─────────────────────────────────────────────────────────────
 
-    def get_positions(self) -> list[Position]:
-        if not self.connected:
-            return []
-        raw = mt5.positions_get()
+    def get_positions(self, strict: bool = False) -> list[Position]:
+        """strict: raise when MT5 fails, instead of reporting 'no positions'."""
+        raw = mt5.positions_get() if self.connected else None
+        if raw is None and strict:
+            raise RuntimeError("Cannot read open positions from MT5")
         if not raw:
             return []
         return [
@@ -273,14 +301,20 @@ class MT5Broker:
                 profit        = round(p.profit, 2),
                 comment       = p.comment,
                 open_time     = str(p.time),
+                magic         = p.magic,
             )
             for p in raw
         ]
 
-    def get_position_for_symbol(self, symbol: str) -> Optional[Position]:
-        mt5_sym = _xm_symbol(symbol)
-        hits = [p for p in self.get_positions() if p.symbol == mt5_sym]
-        return hits[0] if hits else None
+    def position_age_hours(self, position: Position) -> Optional[float]:
+        """
+        Hours since the position opened, or None if unknown. Both times come from
+        the broker, whose clock runs in its own time zone, not UTC or PC time.
+        """
+        tick = mt5.symbol_info_tick(position.symbol) if self.connected else None
+        if tick is None:
+            return None
+        return (tick.time - float(position.open_time)) / 3600
 
     # ── Orders ────────────────────────────────────────────────────────────────
 
@@ -292,10 +326,12 @@ class MT5Broker:
         sl:        Optional[float] = None,
         tp:        Optional[float] = None,
         comment:   str  = "TradingAgents",
-        magic:     int  = 20250101,
+        magic:     int  = APP_MAGIC,
     ) -> OrderResult:
         if not self.connected:
             return OrderResult(False, None, -1, "Not connected")
+        if direction not in ('buy', 'sell'):
+            return OrderResult(False, None, -1, f"Unknown direction {direction!r}")
 
         symbol = _xm_symbol(symbol)  # translate XAUUSD→GOLD etc.
 
@@ -312,6 +348,10 @@ class MT5Broker:
         order_type = mt5.ORDER_TYPE_BUY  if direction == 'buy'  else mt5.ORDER_TYPE_SELL
         price      = tick.ask            if direction == 'buy'  else tick.bid
 
+        if sl is None or (sl >= price if direction == 'buy' else sl <= price):
+            return OrderResult(False, None, -1,
+                               f"Refused: no valid stop loss for {direction} at {price} (SL {sl})")
+
         # Pick filling mode supported by this symbol
         filling_mode = _best_filling_mode(info)
 
@@ -327,8 +367,8 @@ class MT5Broker:
             "type_time":    mt5.ORDER_TIME_GTC,
             "type_filling": filling_mode,
         }
-        if sl is not None: request["sl"] = sl
-        if tp is not None: request["tp"] = tp
+        request["sl"] = round(sl, info.digits)
+        if tp is not None: request["tp"] = round(tp, info.digits)
 
         result = mt5.order_send(request)
         if result is None:
@@ -336,7 +376,8 @@ class MT5Broker:
 
         if result.retcode == mt5.TRADE_RETCODE_DONE:
             logger.info(f"Order placed: {direction} {volume} {symbol} ticket={result.order}")
-            return OrderResult(True, result.order, result.retcode, result.comment)
+            return OrderResult(True, result.order, result.retcode, result.comment,
+                               price=getattr(result, 'price', 0) or price)
 
         logger.warning(f"Order failed: retcode={result.retcode} — {result.comment}")
         return OrderResult(False, None, result.retcode, result.comment)
@@ -406,16 +447,48 @@ class MT5Broker:
         return OrderResult(success, ticket if success else None,
                            result.retcode, result.comment)
 
-    def normalize_volume(self, symbol: str, volume: float) -> float:
-        """Round volume to the symbol's lot step, clamped to [min, max]."""
+    def get_quote(self, symbol: str) -> Optional[Quote]:
         if not self.connected:
-            return round(max(0.01, volume), 2)
-        info = mt5.symbol_info(_xm_symbol(symbol))
+            return None
+        name = _xm_symbol(symbol)
+        info = mt5.symbol_info(name)
         if info is None:
-            return round(max(0.01, volume), 2)
-        vol  = max(info.volume_min, min(info.volume_max, volume))
-        step = info.volume_step
-        return round(round(vol / step) * step, 8)
+            return None
+        if not info.visible:
+            mt5.symbol_select(name, True)
+        tick = mt5.symbol_info_tick(name)
+        if tick is None or tick.bid <= 0 or tick.ask <= 0:
+            return None
+        return Quote(
+            bid           = tick.bid,
+            ask           = tick.ask,
+            digits        = info.digits,
+            min_stop_dist = info.trade_stops_level * info.point,
+            volume_min    = info.volume_min,
+            volume_max    = info.volume_max,
+            volume_step   = info.volume_step,
+        )
+
+    def loss_per_lot(self, symbol: str, direction: str,
+                     entry: float, sl: float) -> Optional[float]:
+        """
+        Money lost, in the account currency, if one lot is stopped out. MT5 works it
+        out, because contract sizes differ (silver 5000 oz, gold 100 oz, stocks 1).
+        """
+        if not self.connected:
+            return None
+        order_type = mt5.ORDER_TYPE_BUY if direction == 'buy' else mt5.ORDER_TYPE_SELL
+        profit = mt5.order_calc_profit(order_type, _xm_symbol(symbol), 1.0, entry, sl)
+        return -profit if profit is not None and profit < 0 else None
+
+    def get_closed_result(self, ticket: int) -> Optional[tuple[float, float]]:
+        """(exit price, net P&L incl. costs) of a closed position, or None if MT5 has no close yet."""
+        deals = mt5.history_deals_get(position=ticket) if self.connected else None
+        exits = [d for d in deals or [] if d.entry == mt5.DEAL_ENTRY_OUT]
+        if not exits:
+            return None
+        net = sum(d.profit + d.commission + d.swap + getattr(d, "fee", 0.0) for d in deals)
+        return exits[-1].price, round(net, 2)
 
     # ── Deal history ──────────────────────────────────────────────────────────
 

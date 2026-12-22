@@ -217,3 +217,7 @@ __marimo__/
 
 # Cache
 **/data_cache/
+
+# Web app data: trades, sessions, login key
+web_data/
+web/trades.db*

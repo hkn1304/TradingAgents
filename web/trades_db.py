@@ -50,7 +50,8 @@ def init_trades_db():
             rw_signal    TEXT,
             cv_signal    TEXT,
             agent_rating TEXT,
-            session_id   TEXT
+            session_id   TEXT,
+            account      TEXT
         );
         CREATE TABLE IF NOT EXISTS equity_snapshots (
             date    TEXT PRIMARY KEY,
@@ -73,7 +74,45 @@ def init_trades_db():
             text TEXT,
             ts   TEXT
         );
+        CREATE TABLE IF NOT EXISTS trading_days (
+            account      TEXT,
+            date         TEXT,
+            start_equity REAL,
+            halted       INTEGER DEFAULT 0,
+            PRIMARY KEY (account, date)
+        );
         """)
+        columns = {r["name"] for r in c.execute("PRAGMA table_info(trade_journal)")}
+        if "account" not in columns:   # database created before accounts were stored
+            c.execute("ALTER TABLE trade_journal ADD COLUMN account TEXT")
+
+
+# ── Daily loss limit ──────────────────────────────────────────────────────────
+# Stored, so neither a restart nor saving the settings page lifts a halt.
+
+def _today() -> str:
+    return datetime.utcnow().strftime("%Y-%m-%d")
+
+
+def day_start_equity(account: str, equity: float) -> float:
+    """Equity when this account was first seen today (UTC); records it on first call."""
+    with _lock, _conn() as c:
+        c.execute("INSERT OR IGNORE INTO trading_days (account, date, start_equity) VALUES (?,?,?)",
+                  (account, _today(), equity))
+        return c.execute("SELECT start_equity FROM trading_days WHERE account=? AND date=?",
+                         (account, _today())).fetchone()["start_equity"]
+
+
+def halt_trading_today(account: str):
+    with _lock, _conn() as c:
+        c.execute("UPDATE trading_days SET halted=1 WHERE account=? AND date=?", (account, _today()))
+
+
+def trading_halted(account: str) -> bool:
+    with _lock, _conn() as c:
+        row = c.execute("SELECT halted FROM trading_days WHERE account=? AND date=?",
+                        (account, _today())).fetchone()
+    return bool(row and row["halted"])
 
 
 # ── Trade journal ─────────────────────────────────────────────────────────────
@@ -93,6 +132,7 @@ def trade_journal_insert(
     cv_signal: str = "",
     agent_rating: str = "",
     session_id: str = "",
+    account: str = "",
 ) -> str:
     jid = str(uuid.uuid4())
     with _lock, _conn() as c:
@@ -100,12 +140,12 @@ def trade_journal_insert(
             """INSERT INTO trade_journal
                (id, ticker, direction, volume, entry_price, sl, mt5_ticket,
                 opened_at, kalman_score, models_agree, regime, z_now,
-                rw_signal, cv_signal, agent_rating, session_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                rw_signal, cv_signal, agent_rating, session_id, account)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (jid, ticker, direction, volume, entry_price, sl, mt5_ticket,
              datetime.utcnow().isoformat(), kalman_score, int(models_agree),
              regime, z_now, rw_signal or "", cv_signal or "",
-             agent_rating, session_id),
+             agent_rating, session_id, account),
         )
     return jid
 
@@ -126,10 +166,11 @@ def trade_journal_close(
         return cur.rowcount > 0
 
 
-def trade_journal_open_tickets() -> list[int]:
+def trade_journal_open_tickets(account: str) -> list[int]:
     with _lock, _conn() as c:
         rows = c.execute(
-            "SELECT mt5_ticket FROM trade_journal WHERE closed_at IS NULL"
+            "SELECT mt5_ticket FROM trade_journal WHERE closed_at IS NULL AND account=?",
+            (account,),
         ).fetchall()
     return [r["mt5_ticket"] for r in rows]
 

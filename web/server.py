@@ -62,10 +62,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from providers import (
     get_market_provider,
@@ -102,6 +101,7 @@ from web.report_summarizer import get_or_build_summary, HORIZONS
 from web.mt5_broker import MT5Broker
 from web.execution_engine import ExecutionEngine
 from web.guardian import guardian_loop
+from web import auth
 from web.trades_db import (
     init_trades_db,
     trade_journal_stats,
@@ -140,12 +140,8 @@ def _guardian_scan(tickers_csv: str, horizon: str = "1d") -> dict:
 # â”€â”€ App â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 app = FastAPI(title="TradingAgents Web", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(auth.LoginMiddleware)
+app.include_router(auth.router)
 
 
 # â”€â”€ Request / Response models â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -202,17 +198,17 @@ class TemplateUpdate(BaseModel):
 
 class MT5ConnectRequest(BaseModel):
     login:    int
-    password: str
-    server:   str
+    password: str = ""    # empty: use the one saved in .env for this login
+    server:   str = ""
 
 
 class MT5ConfigRequest(BaseModel):
-    risk_pct:          Optional[float]     = None
-    max_positions:     Optional[int]       = None
+    risk_pct:          Optional[float]     = Field(None, gt=0, le=0.1)   # 0.01 = 1%
+    max_positions:     Optional[int]       = Field(None, ge=1)
     min_kalman_score:  Optional[int]       = None
     min_close_score:   Optional[int]       = None
     min_hold_score:    Optional[int]       = None
-    tp_rr_ratio:       Optional[float]    = None
+    tp_rr_ratio:       Optional[float]     = Field(None, ge=0)
     agent_max_age_h:   Optional[float]     = None
     auto_tickers:      Optional[list[str]] = None
     enabled:           Optional[bool]      = None
@@ -223,16 +219,21 @@ class MT5ConfigRequest(BaseModel):
     # Guardian settings
     breakeven_atr_mult: Optional[float]     = None
     zombie_bars:        Optional[int]       = None
-    drawdown_pct:       Optional[float]     = None
+    drawdown_pct:       Optional[float]     = Field(None, gt=0, lt=1)
     guardian_enabled:   Optional[bool]      = None
 
 
 class MT5ExecuteRequest(BaseModel):
     ticker:          str
-    direction:       str            # 'bullish' | 'bearish'
+    direction:       str            # 'buy' | 'sell' (or 'bullish' | 'bearish')
     signal_strength: int
     models_agree:    bool
     atr:             Optional[float] = None
+    # Kept in the trade journal
+    regime:          Optional[str]   = None
+    z_now:           Optional[float] = None
+    rw_signal:       Optional[str]   = None
+    cv_signal:       Optional[str]   = None
 
 
 # â”€â”€ /api/models â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -251,6 +252,15 @@ def get_models():
 
 # â”€â”€ /api/config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+def _saved_mt5_accounts() -> dict[str, dict]:
+    """MT5 accounts from .env. Holds passwords: never return this to the browser."""
+    return {
+        name: {key: os.getenv(f"{prefix}_{key.upper()}", "").strip()
+               for key in ("login", "password", "server")}
+        for name, prefix in (("demo", "MT5"), ("real", "MT5_REAL"))
+    }
+
+
 @app.get("/api/config")
 def get_config():
     provider_name = os.getenv("MARKET_DATA_PROVIDER", "yfinance")
@@ -268,24 +278,11 @@ def get_config():
             "portfolio_manager",
         ],
         "mt5_accounts": {
-            "demo": {
-                "login":    os.getenv("MT5_LOGIN", ""),
-                "password": os.getenv("MT5_PASSWORD", ""),
-                "server":   os.getenv("MT5_SERVER", ""),
-                "label":    "ğŸ“Š Demo (MetaQuotes)"
-            },
-            "real": {
-                "login":    os.getenv("MT5_REAL_LOGIN", ""),
-                "password": os.getenv("MT5_REAL_PASSWORD", ""),
-                "server":   os.getenv("MT5_REAL_SERVER", ""),
-                "label":    "ğŸ’° Real (XM Global)"
-            }
+            name: {"login": acc["login"], "server": acc["server"],
+                   "password_saved": bool(acc["password"])}
+            for name, acc in _saved_mt5_accounts().items()
         },
-        "mt5_defaults": {
-            "login":    os.getenv("MT5_LOGIN", ""),
-            "password": os.getenv("MT5_PASSWORD", ""),
-            "server":   os.getenv("MT5_SERVER", ""),
-        },
+        "login_enabled": auth.login_enabled(),
     }
 
 
@@ -719,7 +716,15 @@ def _port_error(ticker: str, msg: str) -> dict:
 
 @app.post("/api/mt5/connect", status_code=200)
 def mt5_connect(body: MT5ConnectRequest):
-    ok, msg = _mt5_broker.connect(body.login, body.password, body.server)
+    password, server = body.password, body.server
+    if not password:
+        saved = next((a for a in _saved_mt5_accounts().values()
+                      if a["login"] == str(body.login) and a["password"]), None)
+        if saved is None:
+            raise HTTPException(400, detail=f"No password saved in .env for login {body.login}")
+        # Its own server too, so a saved password is never sent anywhere else
+        password, server = saved["password"], saved["server"]
+    ok, msg = _mt5_broker.connect(body.login, password, server)
     if not ok:
         raise HTTPException(400, detail=msg)
     acct = _mt5_broker.get_account_info()
@@ -765,6 +770,10 @@ def mt5_execute(body: MT5ExecuteRequest):
         "direction":       body.direction,
         "signal_strength": body.signal_strength,
         "models_agree":    body.models_agree,
+        "regime":          body.regime,
+        "z_now":           body.z_now,
+        "rw_signal":       body.rw_signal,
+        "cv_signal":       body.cv_signal,
     }
     signal, reason = _exec_engine.check_concurrence(body.ticker.upper(), kalman_result)
     if signal is None:
@@ -798,9 +807,7 @@ def mt5_modify(ticket: int, sl: Optional[float] = None, tp: Optional[float] = No
 @app.post("/api/mt5/close/{ticket}")
 def mt5_close(ticket: int):
     # Snapshot position before closing so we can log it
-    pos = _mt5_broker.get_position_for_symbol(
-        next((p.symbol for p in _mt5_broker.get_positions() if p.ticket == ticket), "")
-    )
+    pos = next((p for p in _mt5_broker.get_positions() if p.ticket == ticket), None)
     result = _mt5_broker.close_position(ticket)
     if not result.success:
         raise HTTPException(400, detail=result.comment)
@@ -941,6 +948,7 @@ def _pos_dict(p) -> dict:
         "profit":           p.profit,
         "comment":          p.comment,
         "open_time":        p.open_time,
+        "managed":          p.managed,     # opened by this app, not by hand
     }
 
 

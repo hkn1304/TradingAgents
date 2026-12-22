@@ -1172,6 +1172,7 @@ nav.tab-bar {
         <input class="exec-input" id="exec-server"   type="text"     placeholder="Server">
       </div>
       <button class="exec-btn" id="exec-conn-btn" onclick="mt5Connect()">Connect</button>
+      <button class="exec-btn-sm" id="logout-btn" onclick="logout()" style="display:none;float:right">Log out</button>
       <div id="exec-status-pill" class="exec-status-pill disc">
         <span>●</span><span id="exec-status-text">Disconnected</span>
       </div>
@@ -1537,6 +1538,19 @@ function _cacheTtl(path) {
 }
 
 // ── API fetch ─────────────────────────────────────────────────────────────────
+// When the login has expired, any API call answers 401: go to the login page.
+const _plainFetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+  const r = await _plainFetch(...args);
+  if (r.status === 401) location.replace('/login');
+  return r;
+};
+
+async function logout() {
+  await fetch(API + '/api/logout', { method: 'POST' });
+  location.replace('/login');
+}
+
 async function apiFetch(path, options) {
   const isGet = !options || !options.method || options.method === 'GET';
   const ttl = isGet ? _cacheTtl(path) : 0;
@@ -2926,18 +2940,27 @@ function _selectAccount(preset) {
   const acc = _mt5Accounts[preset];
   if (!acc) return;
   $('exec-login').value = acc.login || '';
-  $('exec-password').value = acc.password || '';  // Auto-fill from .env
   $('exec-server').value = acc.server || '';
-  showToast(`Selected: ${acc.label}`, 'info', 2000);
+  _showSavedPassword(acc);
+  showToast(`Selected: ${preset}`, 'info', 2000);
+}
+
+// The saved password stays on the server; leaving the field empty uses it.
+function _showSavedPassword(acc) {
+  $('exec-password').value = '';
+  $('exec-password').placeholder = acc.password_saved ? 'Password (saved)' : 'Password';
 }
 
 async function loadMt5Defaults() {
   try {
     const cfg = await apiFetch('/api/config');
-    const d = cfg.mt5_defaults || {};
-    if (d.login    && !$('exec-login').value)    $('exec-login').value    = d.login;
-    if (d.password && !$('exec-password').value) $('exec-password').value = d.password;
-    if (d.server   && !$('exec-server').value)   $('exec-server').value   = d.server;
+    const d = cfg.mt5_accounts?.demo || {};
+    if (d.login && !$('exec-login').value) {
+      $('exec-login').value  = d.login;
+      $('exec-server').value = d.server || '';
+      _showSavedPassword(d);
+    }
+    $('logout-btn').style.display = cfg.login_enabled ? 'block' : 'none';
   } catch (e) { /* non-fatal */ }
 }
 
@@ -3517,10 +3540,11 @@ async function runPortfolioScan() {
       .filter(r => !r.error && ['buy','strong_buy','sell','strong_sell'].includes(r.signal))
       .map(r => ({
         ticker:      r.ticker,
-        direction:   r.direction === 'bullish' ? 'buy' : 'sell',
+        direction:   _signalSide(r),
         score:       r.signal_strength,
         modelsAgree: r.models_agree,
-        atr:         null,
+        atr:         r.atr,
+        scan:        r,
       }));
     _renderPendingSignals(_mt5PendingSignals);
     _mt5AutoExecuteFromScan(ordered);
@@ -3778,7 +3802,7 @@ function _renderPortAllocation(data) {
 
 let _mt5Connected  = false;
 let _mt5AutoTickers = {};   // ticker → bool
-let _mt5PendingSignals = []; // [{ticker, direction, score, modelsAgree, atr}]
+let _mt5PendingSignals = []; // [{ticker, direction, score, modelsAgree, atr, scan}]
 let _mt5PlPollTimer = null;
 let _mt5AgentMode = 'manual';   // 'manual' | 'auto'
 let _mt5AutoTemplateId = '';    // template id used in auto mode
@@ -3955,7 +3979,7 @@ async function mt5Connect() {
   const login    = $('exec-login').value.trim();
   const password = $('exec-password').value;
   const server   = $('exec-server').value.trim();
-  if (!login || !password || !server) { alert('Fill login, password, server'); return; }
+  if (!login || (password && !server)) { alert('Fill login, password, server'); return; }
   const btn = $('exec-conn-btn');
   btn.disabled = true; btn.textContent = 'Connecting…';
   try {
@@ -3987,6 +4011,10 @@ async function mt5Disconnect() {
 }
 
 async function mt5SaveConfig() {
+  if (parseFloat($('exec-risk').value) > 0.1) {
+    alert('Risk per trade is a fraction: 0.01 means 1%. The maximum is 0.1 (10%).');
+    return;
+  }
   _mt5AutoTemplateId = $('exec-auto-template')?.value || _mt5AutoTemplateId;
   const payload = {
     risk_pct:          parseFloat($('exec-risk').value)          || 0.01,
@@ -4093,21 +4121,19 @@ function _renderPendingSignals(signals) {
             ${s.atr ? '· ATR ' + fmt(s.atr,4) : ''}
           </div>
         </div>
-        <button class="exec-btn" onclick="mt5ApproveSignal('${s.ticker}','${s.direction}',${s.score},${s.modelsAgree},${s.atr||0})">
+        <button class="exec-btn" onclick="mt5ApproveSignal('${s.ticker}')">
           ▶ Execute
         </button>
       </div>
     </div>`).join('');
 }
 
-async function mt5ApproveSignal(ticker, direction, score, modelsAgree, atr) {
+async function mt5ApproveSignal(ticker) {
   if (!_mt5Connected) { alert('MT5 not connected'); return; }
+  const signal = _mt5PendingSignals.find(s => s.ticker === ticker);
+  if (!signal) return;
   try {
-    const d = await apiFetch('/api/mt5/execute', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ ticker, direction, signal_strength: score, models_agree: modelsAgree, atr: atr||null }),
-    });
+    const d = await _mt5Execute(signal.scan, signal.direction);
     if (d.executed && d.log?.success) {
       alert(`✓ Order placed — ticket ${d.log.ticket}`);
       _mt5PendingSignals = _mt5PendingSignals.filter(s => s.ticker !== ticker);
@@ -4135,6 +4161,7 @@ function mt5EditTP(ticket, currentTP) {
 }
 
 async function mt5SaveSL(ticket) {
+  if (!_mt5EditingPos) return;   // Enter already saved it; this is the blur that follows
   const input = $(`sl-edit-${ticket}`);
   const newSL = parseFloat(input?.value) || null;
   _mt5EditingPos = null;
@@ -4143,7 +4170,7 @@ async function mt5SaveSL(ticket) {
     return;
   }
   try {
-    const d = await apiFetch(`/api/mt5/modify/${ticket}?sl=${newSL}`);
+    const d = await apiFetch(`/api/mt5/modify/${ticket}?sl=${newSL}`, { method: 'POST' });
     if (d.success) {
       showToast(`✓ SL updated to ${newSL}`, 'success', 2000);
       mt5RefreshPositions();
@@ -4158,6 +4185,7 @@ async function mt5SaveSL(ticket) {
 }
 
 async function mt5SaveTP(ticket) {
+  if (!_mt5EditingPos) return;
   const input = $(`tp-edit-${ticket}`);
   const newTP = parseFloat(input?.value) || null;
   _mt5EditingPos = null;
@@ -4166,7 +4194,7 @@ async function mt5SaveTP(ticket) {
     return;
   }
   try {
-    const d = await apiFetch(`/api/mt5/modify/${ticket}?tp=${newTP}`);
+    const d = await apiFetch(`/api/mt5/modify/${ticket}?tp=${newTP}`, { method: 'POST' });
     if (d.success) {
       showToast(`✓ TP updated to ${newTP}`, 'success', 2000);
       mt5RefreshPositions();
@@ -4204,13 +4232,6 @@ async function mt5RefreshPositions() {
     $('exec-positions-body').innerHTML = positions.length ? positions.map(p => {
       const slTxt = p.sl && p.sl > 0 ? fmt(p.sl, 4) : '—';
       const tpTxt = p.tp && p.tp > 0 ? fmt(p.tp, 4) : '—';
-      // Calculate profit/loss if TP or SL is hit
-      const slDist = p.sl && p.sl > 0 ? Math.abs(p.entry_price - p.sl) : 0;
-      const tpDist = p.tp && p.tp > 0 ? Math.abs(p.entry_price - p.tp) : 0;
-      const slPnl = slDist * p.volume;  // Loss amount (as positive)
-      const tpPnl = tpDist * p.volume;  // Profit amount
-      const slTxt2 = p.sl && p.sl > 0 ? `−${fmt(slPnl)}` : '—';
-      const tpTxt2 = p.tp && p.tp > 0 ? `+${fmt(tpPnl)}` : '—';
       const slColor = p.direction === 'buy' && p.sl && p.sl > p.entry_price ? 'neutral-c' :
                       p.direction === 'sell' && p.sl && p.sl < p.entry_price ? 'neutral-c' : '';
       const tpColor = p.direction === 'buy' && p.tp && p.tp > p.entry_price ? 'bull-c' :
@@ -4229,12 +4250,12 @@ async function mt5RefreshPositions() {
         <td class="${slColor}" style="font-size:11px;cursor:pointer;padding:4px" onclick="mt5EditSL(${p.ticket}, ${p.sl||0})">
           ${isEditSL
             ? `<input type="number" step="0.01" value="${p.sl||''}" id="sl-edit-${p.ticket}" style="width:60px;padding:2px" autofocus onblur="mt5SaveSL(${p.ticket})" onkeydown="if(event.key==='Enter') mt5SaveSL(${p.ticket})">`
-            : `<span title="SL ${slTxt} = ${slTxt2} P&L">${slTxt}</span>`}
+            : `<span title="Click to edit">${slTxt}</span>`}
         </td>
         <td class="${tpColor}" style="font-size:11px;cursor:pointer;padding:4px" onclick="mt5EditTP(${p.ticket}, ${p.tp||0})">
           ${isEditTP
             ? `<input type="number" step="0.01" value="${p.tp||''}" id="tp-edit-${p.ticket}" style="width:60px;padding:2px" autofocus onblur="mt5SaveTP(${p.ticket})" onkeydown="if(event.key==='Enter') mt5SaveTP(${p.ticket})">`
-            : `<span title="TP ${tpTxt} = ${tpTxt2} P&L">${tpTxt}</span>`}
+            : `<span title="Click to edit">${tpTxt}</span>`}
         </td>
         <td class="${p.profit>=0?'bull-c':'bear-c'}">${sign(p.profit)}${fmt(p.profit)}</td>
         <td><button class="exec-btn-danger" onclick="mt5ClosePosition(${p.ticket})">✕</button></td>
@@ -4255,7 +4276,8 @@ async function mt5RefreshPositions() {
 
 function _startPlPoll() {
   if (_mt5PlPollTimer) return;
-  _mt5PlPollTimer = setInterval(mt5RefreshPositions, 1000);
+  // Not while a stop or target is being typed: redrawing would drop the input
+  _mt5PlPollTimer = setInterval(() => { if (!_mt5EditingPos) mt5RefreshPositions(); }, 1000);
 }
 
 function _stopPlPoll() {
@@ -4406,6 +4428,31 @@ async function _renderTradeLog() {
   } catch {}
 }
 
+// The side shown on the scan card: 'buy' | 'sell' | null
+function _signalSide(r) {
+  if (['buy', 'strong_buy'].includes(r.signal))   return 'buy';
+  if (['sell', 'strong_sell'].includes(r.signal)) return 'sell';
+  return null;
+}
+
+function _mt5Execute(r, direction) {
+  return apiFetch('/api/mt5/execute', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      ticker: r.ticker,
+      direction,
+      signal_strength: r.signal_strength,
+      models_agree: r.models_agree,
+      atr: r.atr || null,
+      regime: r.regime,
+      z_now: r.z_now,
+      rw_signal: r.rw_signal,
+      cv_signal: r.cv_signal,
+    }),
+  });
+}
+
 // Auto-execute hook called from runPortfolioScan() after scan completes
 async function _mt5AutoExecuteFromScan(scanResults) {
   if (!_mt5Connected) return;
@@ -4414,12 +4461,13 @@ async function _mt5AutoExecuteFromScan(scanResults) {
   const minCloseScore = parseInt($('exec-minclosescore')?.value) || 70;
   const minHoldScore  = parseInt($('exec-minkholdscore')?.value) || 35;
 
-  // Fetch current open positions once for the whole batch
+  // Fetch open positions once for the whole batch. Only ones this app opened:
+  // auto-close must never touch a trade the user opened by hand.
   let openPositions = {};
   try {
     const st = await apiFetch('/api/mt5/status');
     for (const p of (st.positions || [])) {
-      openPositions[p.canonical_ticker || p.symbol] = p;
+      if (p.managed) openPositions[p.canonical_ticker || p.symbol] = p;
     }
   } catch {}
 
@@ -4469,6 +4517,9 @@ async function _mt5AutoExecuteFromScan(scanResults) {
       continue;
     }
 
+    // Trade only when the bar direction and the signal on the card say the same
+    if (_signalSide(r) !== dir) continue;
+
     // ── ATR volatility warning ────────────────────────────────────────────────
     if (r.atr_high) {
       showToast(`⚡ ${r.ticker}: High volatility (ATR ×${r.atr_ratio}) — order placed but risk is elevated`, 'warn', 7000);
@@ -4480,17 +4531,7 @@ async function _mt5AutoExecuteFromScan(scanResults) {
     }
 
     try {
-      const d = await apiFetch('/api/mt5/execute', {
-        method: 'POST',
-        headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({
-          ticker: r.ticker,
-          direction: dir,
-          signal_strength: r.signal_strength,
-          models_agree: r.models_agree,
-          atr: r.atr || null,
-        }),
-      });
+      const d = await _mt5Execute(r, dir);
       if (d.executed && d.log?.success) {
         console.log(`Auto-executed ${r.ticker} ${dir} ticket=${d.log.ticket}`);
         mt5RefreshPositions();

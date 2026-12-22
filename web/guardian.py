@@ -1,15 +1,18 @@
 """
 Position guardian: 60-second background loop that manages open MT5
-positions after entry.
+positions after entry. It closes and moves stops only on positions this app
+opened (Position.managed), never on trades opened by hand.
 
   · Breakeven lock — once price moves half the entry→SL distance in
-    favour, the stop loss is moved to the entry price (worst case = 0).
+    favour, the stop loss is moved to the entry price. A gap or the
+    spread can still make the trade end in a small loss.
   · Zombie exit   — positions stalled in loss beyond zombie_bars hours
     are closed; the signal has decayed.
   · Signal-flip alert — every 15 min the current Kalman direction is
     recomputed for each open position; a contradiction writes an alert.
-  · Daily drawdown kill-switch — if equity falls drawdown_pct below the
-    day's starting balance, auto-execution is disabled for the day.
+  · Daily loss limit — if equity falls drawdown_pct below its first value
+    of the day, no new trade opens on that account until 00:00 UTC. Open
+    positions are left alone (see ExecutionEngine.daily_loss_halt).
   · Morning briefing — once per day at 08:00 UTC a plain-text summary
     of positions and watchlist signals is stored for the PWA banner.
   · Equity snapshot — one balance/equity row per day for the equity curve.
@@ -42,10 +45,7 @@ FLIP_CHECK_INTERVAL_S = 900  # 15 min per ticker
 _breakeven_done:  set[int] = set()           # tickets with SL already moved
 _alerted_today:   set[tuple[int, str]] = set()  # (ticket, date) flip alerts sent
 _last_flip_check: dict[str, float] = {}      # ticker → unix ts of last Kalman check
-_last_seen:       dict[int, dict] = {}       # ticket → last known price/profit
-_day_start_balance: Optional[float] = None
 _current_day:       Optional[str] = None
-_killswitch_fired_day: Optional[str] = None
 _last_briefing_date:   Optional[str] = None
 _last_snapshot_date:   Optional[str] = None
 
@@ -71,48 +71,47 @@ async def guardian_loop(broker, engine, scan_fn: Callable | None = None,
 
 
 def _tick(broker, engine, scan_fn):
-    _roll_day(broker)
+    _roll_day()
     if not broker.connected:
         return
+    acct = broker.get_account_info()
+    if acct is None:
+        return
+    engine.daily_loss_halt(acct)
     cfg = engine.get_config()
     if not cfg.get("guardian_enabled", True):
         return
-    positions = broker.get_positions()
-    _sync_journal(positions)
-    _check_positions(broker, engine, positions, cfg)
-    _check_daily_drawdown(broker, engine, cfg)
+    positions = broker.get_positions(strict=True)
+    _sync_journal(broker, acct, positions)
+    _check_positions(broker, positions, cfg)
     _maybe_morning_briefing(broker, engine, scan_fn)
     _maybe_equity_snapshot(broker)
 
 
-def _roll_day(broker):
-    """Reset per-day state at UTC midnight; record day-start balance."""
-    global _current_day, _day_start_balance
+def _roll_day():
+    """Reset per-day state at UTC midnight."""
+    global _current_day
     today = datetime.utcnow().strftime("%Y-%m-%d")
     if today != _current_day:
         _current_day = today
-        _day_start_balance = None
         _alerted_today.clear()
-    if _day_start_balance is None and broker.connected:
-        acct = broker.get_account_info()
-        if acct:
-            _day_start_balance = acct.balance
 
 
-def _sync_journal(positions):
-    """Close journal rows whose MT5 position has disappeared."""
+def _sync_journal(broker, acct, positions):
+    """Record the outcome of this account's journaled trades that MT5 has closed."""
     open_tickets = {p.ticket for p in positions}
-    for p in positions:
-        _last_seen[p.ticket] = {"price": p.current_price, "profit": p.profit}
-    for ticket in trade_journal_open_tickets():
-        if ticket not in open_tickets:
-            seen = _last_seen.pop(ticket, {})
-            trade_journal_close(ticket, seen.get("price"), seen.get("profit"))
-            logger.info(f"Journal closed for ticket {ticket} "
-                        f"pnl={seen.get('profit')}")
+    for ticket in trade_journal_open_tickets(acct.key):
+        if ticket in open_tickets:
+            continue
+        result = broker.get_closed_result(ticket)
+        if result is None:   # not in MT5's history yet: try again next tick
+            continue
+        price, pnl = result
+        trade_journal_close(ticket, price, pnl)
+        logger.info(f"Journal closed for ticket {ticket} pnl={pnl}")
 
 
-def _check_positions(broker, engine, positions, cfg):
+def _check_positions(broker, positions, cfg):
     now_ts = datetime.utcnow().timestamp()
     zombie_h = cfg.get("zombie_bars", 20)
 
@@ -120,7 +119,7 @@ def _check_positions(broker, engine, positions, cfg):
         # ── Breakeven lock ────────────────────────────────────────────────
         # The original SL sits 2×ATR away; half that distance ≈ 1×ATR of
         # favourable movement earns a free trade.
-        if p.ticket not in _breakeven_done and p.sl:
+        if p.managed and p.ticket not in _breakeven_done and p.sl:
             sl_dist = abs(p.entry_price - p.sl)
             be_mult = cfg.get("breakeven_atr_mult", 1.0)
             trigger = 0.5 * sl_dist * be_mult
@@ -138,15 +137,10 @@ def _check_positions(broker, engine, positions, cfg):
                                 f"SL → {p.entry_price}")
 
         # ── Zombie exit ───────────────────────────────────────────────────
-        try:
-            open_ts = float(p.open_time)
-            age_h = (now_ts - open_ts) / 3600
-        except (ValueError, TypeError):
-            age_h = 0
-        if age_h >= zombie_h and p.profit <= 0:
+        age_h = broker.position_age_hours(p) if p.managed else None
+        if age_h is not None and age_h >= zombie_h and p.profit <= 0:
             res = broker.close_position(p.ticket)
             if res.success:
-                trade_journal_close(p.ticket, p.current_price, p.profit)
                 logger.info(f"Zombie exit: {p.symbol} ticket {p.ticket} "
                             f"after {age_h:.0f}h, pnl={p.profit}")
             continue
@@ -200,22 +194,6 @@ def _check_signal_flip(position):
         logger.debug(f"Flip check failed for {position.symbol}: {exc}")
 
 
-def _check_daily_drawdown(broker, engine, cfg):
-    global _killswitch_fired_day
-    if _day_start_balance is None or _killswitch_fired_day == _current_day:
-        return
-    acct = broker.get_account_info()
-    if acct is None or _day_start_balance <= 0:
-        return
-    dd = (acct.equity - _day_start_balance) / _day_start_balance
-    limit = cfg.get("drawdown_pct", 0.02)
-    if dd < -limit:
-        engine.update_config(enabled=False)
-        _killswitch_fired_day = _current_day
-        logger.warning(f"Drawdown kill-switch fired: {dd:.2%} < -{limit:.2%} — "
-                       "auto-execution disabled")
-
-
 def _maybe_morning_briefing(broker, engine, scan_fn):
     global _last_briefing_date
     now = datetime.utcnow()
@@ -253,7 +231,9 @@ def _maybe_morning_briefing(broker, engine, scan_fn):
             logger.debug(f"Briefing scan failed: {exc}")
 
     if not cfg.get("enabled", True):
-        lines.append("⚠ Auto-execution is DISABLED (kill-switch or manual).")
+        lines.append("⚠ Auto-execution is DISABLED.")
+    if acct and engine.daily_loss_halt(acct):
+        lines.append("⚠ Daily loss limit reached: no new trades until 00:00 UTC.")
 
     briefing_insert(today, "\n".join(lines))
     logger.info("Morning briefing stored")
