@@ -576,6 +576,8 @@ nav.tab-bar {
       <div id="news-body"><div class="skeleton" style="height:80px"></div></div>
     </div>
 
+    <button class="chart-btn" id="logout-btn" onclick="logout()" style="display:none;margin:8px auto 16px">Log out</button>
+
   </div><!-- /tab-markets -->
 
   <!-- ── Tab 2: Agents ──────────────────────────────────────────────────── -->
@@ -594,11 +596,11 @@ nav.tab-bar {
         <div class="date-row">
           <label for="agents-horizon">Horizon</label>
           <select id="agents-horizon" onchange="localStorage.setItem('ta_agents_horizon',this.value)">
-            <option value="intraday">Intraday (today)</option>
-            <option value="1day">1 Day</option>
-            <option value="1week" selected>1 Week</option>
-            <option value="1month">1 Month</option>
-            <option value="longterm">Long-term (3+ months)</option>
+            <option value="today">Today -- intraday &amp; end-of-day close</option>
+            <option value="tomorrow">Tomorrow -- next session open/close</option>
+            <option value="week" selected>This Week -- next 5 trading days</option>
+            <option value="month">This Month -- next 3-4 weeks</option>
+            <option value="longterm">Long-term -- 3+ months</option>
           </select>
         </div>
 
@@ -676,6 +678,7 @@ nav.tab-bar {
             <option value="tomorrow">Tomorrow -- next session open/close</option>
             <option value="week" selected>This Week -- next 5 trading days</option>
             <option value="month">This Month -- next 3-4 weeks</option>
+            <option value="longterm">Long-term -- 3+ months</option>
           </select>
         </div>
 
@@ -831,6 +834,14 @@ nav.tab-bar {
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const API = window.location.origin;
+
+// When the login has expired, any API call answers 401: go to the login page.
+const _plainFetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+  const r = await _plainFetch(...args);
+  if (r.status === 401) location.replace('/login');
+  return r;
+};
 const PRICE_INTERVAL_MS    = 6000;   // 6 s
 const MARKETS_INTERVAL_MS  = 5 * 60 * 1000;  // 5 min
 
@@ -852,6 +863,14 @@ function fmt(n, decimals = 2) {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
   });
+}
+
+// Browsers and templates may still hold the horizon names used by older versions.
+const _OLD_HORIZONS = { intraday: 'today', '1day': 'tomorrow', '1week': 'week', '1month': 'month' };
+function setHorizon(id, value) {
+  const el = $(id);
+  el.value = _OLD_HORIZONS[value] || value || 'week';
+  if (!el.value) el.value = 'week';
 }
 
 function sign(n) { return n >= 0 ? '+' : ''; }
@@ -1174,7 +1193,7 @@ const _TIER2_DEFS = [
 function initAgentsTab() {
   const today = new Date().toISOString().slice(0, 10);
   $('agents-date').value = localStorage.getItem('ta_agents_date') || today;
-  $('agents-horizon').value = localStorage.getItem('ta_agents_horizon') || 'week';
+  setHorizon('agents-horizon', localStorage.getItem('ta_agents_horizon'));
 
   // Build Tier 1 chips — use div not label to avoid checkbox double-fire
   $('analyst-chips').innerHTML = _TIER1_DEFS.map(a => `
@@ -1520,7 +1539,7 @@ let _agentStartMap      = {};   // name → timestamp
 function initAnalysisTab() {
   const today = new Date().toISOString().slice(0, 10);
   $('analysis-date').value = localStorage.getItem('ta_analysis_date') || today;
-  $('analysis-horizon').value = localStorage.getItem('ta_analysis_horizon') || 'week';
+  setHorizon('analysis-horizon', localStorage.getItem('ta_analysis_horizon'));
 
   // Build analyst checkboxes
   $('analysis-analyst-chips').innerHTML = _TIER1_DEFS.map(a => `
@@ -2200,7 +2219,7 @@ async function applyTemplate(id) {
 
     // Apply depth + horizon
     if (cfg.research_depth)   $('analysis-depth').value   = String(cfg.research_depth);
-    if (cfg.forecast_horizon) $('analysis-horizon').value = cfg.forecast_horizon;
+    setHorizon('analysis-horizon', cfg.analysis_horizon || cfg.forecast_horizon);
 
     // Switch to analysis tab
     switchTab('analysis');
@@ -2210,6 +2229,20 @@ async function applyTemplate(id) {
 function analysisOnVisible() {
   loadTemplates();
   loadTvAlerts();
+}
+
+// ── Login ─────────────────────────────────────────────────────────────────────
+
+async function showLogoutIfNeeded() {
+  try {
+    const cfg = await apiFetch('/api/config');
+    $('logout-btn').style.display = cfg.login_enabled ? 'block' : 'none';
+  } catch (_) { /* the button stays hidden */ }
+}
+
+async function logout() {
+  await fetch(API + '/api/logout', { method: 'POST' });
+  location.replace('/login');
 }
 
 // ── TradingView alerts ────────────────────────────────────────────────────────
@@ -2370,6 +2403,7 @@ function init() {
   initAgentsTab();
   initAnalysisTab();
   loadModelOptions();
+  showLogoutIfNeeded();
   setInterval(() => { if (_activeTab === 'analysis') loadTvAlerts(); }, 30000);
   loadSessionHistory();
 

@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d1117">
+<title>Log in · TradingAgents</title>
+<link rel="icon" href="/icon-192.svg">
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100dvh; padding: 16px;
+    display: grid; place-items: center;
+    background: #0d1117; color: #e6edf3;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  form {
+    width: 100%; max-width: 340px; padding: 24px;
+    background: #161b22; border: 1px solid #30363d; border-radius: 12px;
+  }
+  h1 { margin: 0 0 20px; font-size: 20px; }
+  label { display: block; margin-bottom: 6px; font-size: 13px; color: #8b949e; }
+  input, button { width: 100%; min-height: 44px; border-radius: 8px; font: inherit; font-size: 16px; }
+  input { padding: 0 12px; background: #1f2937; border: 1px solid #30363d; color: #e6edf3; }
+  button { margin-top: 16px; border: 0; background: #58a6ff; color: #0d1117; font-weight: 700; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  input:focus-visible, button:focus-visible { outline: 2px solid #58a6ff; outline-offset: 2px; }
+  #error { margin: 12px 0 0; font-size: 14px; color: #ff7b72; }
+  #error:empty { display: none; }
+</style>
+</head>
+<body>
+<form id="form">
+  <h1>TradingAgents</h1>
+  <!-- Lets password managers save the login under a name -->
+  <input type="text" name="username" value="tradingagents" autocomplete="username" hidden>
+  <label for="password">Password</label>
+  <input id="password" type="password" autocomplete="current-password" required autofocus>
+  <button id="submit">Log in</button>
+  <p id="error" role="alert"></p>
+</form>
+<script>
+const form = document.getElementById('form');
+const input = document.getElementById('password');
+const button = document.getElementById('submit');
+const error = document.getElementById('error');
+
+form.addEventListener('submit', async e => {
+  e.preventDefault();
+  error.textContent = '';
+  button.disabled = true;
+  try {
+    const r = await fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: input.value }),
+    });
+    if (r.ok) { location.replace('/'); return; }
+    const body = await r.json().catch(() => ({}));
+    error.textContent = typeof body.detail === 'string' ? body.detail : 'Login failed. Try again.';
+    input.select();
+  } catch (_) {
+    error.textContent = 'Could not reach the server.';
+  }
+  button.disabled = false;
+});
+</script>
+</body>
+</html>

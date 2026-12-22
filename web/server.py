@@ -1,8 +1,12 @@
 """
 FastAPI application — all REST endpoints + WebSocket streaming.
 
-Route map
+Route map (everything needs a login except auth.PUBLIC_PATHS)
 ─────────
+GET  /login                           login page
+POST /api/login                       password → session cookie
+POST /api/logout                      clear the session cookie
+
 GET  /api/config                      provider capabilities + available agents
 GET  /api/markets/price               live price (5-10 s refresh)
 GET  /api/markets/ohlcv               OHLCV bars
@@ -22,7 +26,7 @@ DELETE /api/sessions/{session_id}     delete session
 
 GET  /api/sessions/{session_id}/chat    chat history
 POST /api/sessions/{session_id}/chat   send message → get reply
-GET  /api/sessions/{session_id}/summary compact JSON card (horizon=today|tomorrow|week|month)
+GET  /api/sessions/{session_id}/summary compact JSON card (horizon=today|tomorrow|week|month|longterm)
 
 GET  /api/templates                   list templates
 POST /api/templates                   create template
@@ -46,17 +50,16 @@ import os
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 
 from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.concurrency import run_in_threadpool
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import AfterValidator, BaseModel
 
 from providers import (
     get_market_provider,
@@ -88,8 +91,9 @@ from web.job_runner import (
     cancel_session,
 )
 from web.chat import chat as chat_handler
-from web.report_summarizer import get_or_build_summary, HORIZONS
-from web import tradingview
+from web.report_summarizer import get_or_build_summary
+from tradingagents.horizons import DEFAULT_HORIZON, normalize_horizon
+from web import auth, tradingview
 
 logger = logging.getLogger(__name__)
 
@@ -107,28 +111,24 @@ async def lifespan(_: FastAPI):
 # ── App ────────────────────────────────────────────────────────────────────────
 
 app = FastAPI(title="TradingAgents Web", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(auth.LoginMiddleware)
+app.include_router(auth.router)
 
 
 # ── Request / Response models ──────────────────────────────────────────────────
+
+HorizonName = Annotated[str, AfterValidator(normalize_horizon)]
 
 class JobSubmit(BaseModel):
     ticker:           str
     analysis_date:    str
     analysts:         list[str]          # e.g. ["market","fundamentals"]
     research_depth:   int   = 1          # 1 | 3 | 5
-    forecast_horizon: str   = "1week"    # intraday|1day|1week|1month|longterm
     llm_provider:     str   = "anthropic"
     quick_llm:        Optional[str] = None
     deep_llm:         Optional[str] = None
     output_language:  str   = "English"
-    analysis_horizon: str   = "week"     # today | tomorrow | week | month
-    backend_url:      Optional[str] = None
+    analysis_horizon: HorizonName = DEFAULT_HORIZON   # see tradingagents/horizons.py
     anthropic_effort: Optional[str] = None
     openai_reasoning_effort: Optional[str] = None
     google_thinking_level:   Optional[str] = None
@@ -138,13 +138,11 @@ class AgentRunSubmit(BaseModel):
     ticker:          str
     analysis_date:   str
     analysts:        list[str]           # Tier 1 only: market/social/news/fundamentals
-    forecast_horizon: str  = "1week"    # intraday|1day|1week|1month|longterm
     llm_provider:    str   = "anthropic"
     quick_llm:       Optional[str] = None
     deep_llm:        Optional[str] = None
     output_language: str   = "English"
-    analysis_horizon: str  = "week"      # today | tomorrow | week | month
-    backend_url:     Optional[str] = None
+    analysis_horizon: HorizonName = DEFAULT_HORIZON   # see tradingagents/horizons.py
     anthropic_effort: Optional[str] = None
     openai_reasoning_effort: Optional[str] = None
     google_thinking_level:   Optional[str] = None
@@ -187,6 +185,7 @@ def get_config():
     provider_name = os.getenv("MARKET_DATA_PROVIDER", "yfinance")
     provider = get_market_provider()
     return {
+        "login_enabled": auth.login_enabled(),
         "market_provider": provider_name,
         "pipeline_provider": os.getenv("PIPELINE_DATA_PROVIDER", "yfinance"),
         "provider_capabilities": [c.value for c in provider.CAPABILITIES],
@@ -473,14 +472,16 @@ async def post_chat(session_id: str, body: ChatMessage):
 @app.get("/api/sessions/{session_id}/summary")
 def get_summary(session_id: str, horizon: str = "week", force: bool = False):
     """Return a compact JSON card (~2 KB) summarising all reports for the session.
-    horizon: today | tomorrow | week | month
+    horizon: today | tomorrow | week | month | longterm
     force: bypass cache and re-extract (used while pipeline is still running)
     """
     session = session_get(session_id)
     if not session:
         raise HTTPException(404, detail="Session not found")
-    if horizon not in HORIZONS:
-        raise HTTPException(400, detail=f"horizon must be one of: {list(HORIZONS)}")
+    try:
+        horizon = normalize_horizon(horizon)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc))
 
     all_reports = report_get_all(session_id)
     investment_state = session.get("investment_debate_state") or {}

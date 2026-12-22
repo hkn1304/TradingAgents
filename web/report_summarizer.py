@@ -14,24 +14,18 @@ import re
 from functools import lru_cache
 from typing import Optional
 
+from tradingagents.horizons import HORIZONS, normalize_horizon
+
 logger = logging.getLogger(__name__)
 
 # ── JSON schema template sent to Claude ───────────────────────────────────────
-
-# Valid horizon values shown in the UI
-HORIZONS = {
-    "today":    "Today (intraday/end-of-day)",
-    "tomorrow": "Tomorrow (next session)",
-    "week":     "This Week (5 trading days)",
-    "month":    "This Month (3-4 weeks)",
-}
 
 _SCHEMA = {
     "meta": {
         "ticker": "string",
         "asset": "string — human-readable e.g. 'Silver spot price (XAG/USD)'",
         "date": "YYYY-MM-DD",
-        "horizon": "today | tomorrow | week | month",
+        "horizon": "today | tomorrow | week | month | longterm",
     },
     "signal": {
         "action": "BUY | SELL | HOLD | OVERWEIGHT | UNDERWEIGHT",
@@ -223,7 +217,7 @@ def build_summary(
     prompt = _EXTRACTION_PROMPT.format(
         schema=json.dumps(_SCHEMA, indent=2),
         reports=reports_block[:12000],
-        horizon=HORIZONS.get(horizon, horizon),
+        horizon=HORIZONS[normalize_horizon(horizon)].scope,
     )
 
     # Try Anthropic Haiku → Google Gemini → DeepSeek V3 (each cheaper/free-er)

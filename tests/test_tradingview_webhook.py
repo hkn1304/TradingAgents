@@ -16,6 +16,7 @@ SECRET = "test-secret-0123456789"
 def queued(monkeypatch, tmp_path):
     """Isolated DB, webhook enabled, and the pipeline replaced by a recorder."""
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "t.db")
+    monkeypatch.delenv("APP_PASSWORD", raising=False)
     monkeypatch.setenv("TRADINGVIEW_WEBHOOK_SECRET", SECRET)
     for name in ("LLM_PROVIDER", "COOLDOWN_MINUTES", "MAX_RUNS_PER_DAY"):
         monkeypatch.delenv(f"TRADINGVIEW_{name}", raising=False)
@@ -25,7 +26,9 @@ def queued(monkeypatch, tmp_path):
     return jobs
 
 
-client = TestClient(app)   # no lifespan: the real worker thread must not start
+# No lifespan, so the real worker thread does not start. The client looks like a browser
+# on the server's own computer, which needs no login while APP_PASSWORD is empty.
+client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000))
 
 
 def post(body, **headers):

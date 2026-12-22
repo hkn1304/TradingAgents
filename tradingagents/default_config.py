@@ -32,7 +32,7 @@ DEFAULT_CONFIG = {
     # Internal agent debate stays in English for reasoning quality
     "output_language": "English",
     # Analysis horizon — controls the timeframe analysts target in their CONCLUSION
-    # Valid values: "today" | "tomorrow" | "week" | "month"
+    # Valid values: see tradingagents/horizons.py
     "analysis_horizon": "week",
     # Debate and discussion settings
     "max_debate_rounds": 1,

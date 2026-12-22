@@ -220,6 +220,16 @@ print(decision)
 
 See `tradingagents/default_config.py` for all configuration options.
 
+## Web App Login
+
+Set `APP_PASSWORD` (12 or more characters) in `.env` and restart the server. Every page,
+API route and WebSocket then needs that password; a login lasts 30 days per device.
+Without a password the app only opens on the computer it runs on, so it cannot be reached
+through ngrok or from your phone. The TradingView webhook uses its own secret instead.
+
+After 5 wrong passwords an address has to wait 15 minutes. Changing the password logs
+every device out.
+
 ## TradingView Alerts (web app)
 
 A TradingView alert can start a full analysis in the web app. The bundled indicator

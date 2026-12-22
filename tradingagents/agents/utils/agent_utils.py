@@ -1,5 +1,8 @@
 from langchain_core.messages import HumanMessage, RemoveMessage
 
+from tradingagents.dataflows.config import get_config
+from tradingagents.horizons import HORIZONS, Horizon, normalize_horizon
+
 # Import tools from separate utility files
 from tradingagents.agents.utils.core_stock_tools import (
     get_stock_data
@@ -28,39 +31,14 @@ __all__ = [
 ]
 
 
-_HORIZON_GUIDANCE: dict[str, tuple[str, str]] = {
-    "intraday": (
-        "Intraday (today)",
-        "Focus on the next 4–8 hours. Use 1H/4H price action, intraday key levels, "
-        "and immediate catalysts only. Targets should be reachable within the session.",
-    ),
-    "1day": (
-        "1 Day",
-        "Focus on the next 24 hours. Reference daily chart structure, overnight news "
-        "catalysts, and today's key levels. Targets should be reachable within 1–2 sessions.",
-    ),
-    "1week": (
-        "1 Week",
-        "Focus on the next 5–7 trading days. Reference weekly pivots, any scheduled macro "
-        "events (FOMC, CPI, earnings), and the multi-day trend.",
-    ),
-    "1month": (
-        "1 Month",
-        "Focus on the next 3–4 weeks. Reference monthly trend, key macro data releases, "
-        "and medium-term support/resistance zones.",
-    ),
-    "longterm": (
-        "Long-term (3+ months)",
-        "Focus on the next 3 or more months. Reference structural fundamentals, the "
-        "long-term trend, and major macro/geopolitical drivers.",
-    ),
-}
+def _configured_horizon() -> Horizon:
+    return HORIZONS[normalize_horizon(get_config().get("analysis_horizon"))]
 
 
-def get_conclusion_template(horizon: str = "1week") -> str:
-    key = horizon.lower().replace(" ", "").replace("-", "")
-    label, guidance = _HORIZON_GUIDANCE.get(key, _HORIZON_GUIDANCE["1week"])
-    return _build_conclusion_template(label, guidance)
+def get_conclusion_template() -> str:
+    """Return the CONCLUSION format, written for the run's configured horizon."""
+    horizon = _configured_horizon()
+    return _build_conclusion_template(horizon.label, horizon.guidance)
 
 
 def _build_conclusion_template(label: str, guidance: str) -> str:
@@ -96,25 +74,14 @@ def _build_conclusion_template(label: str, guidance: str) -> str:
     )
 
 
-_HORIZON_LABELS = {
-    "today":    "today (intraday price action and end-of-day close)",
-    "tomorrow": "tomorrow (next trading session open, high, low, close)",
-    "week":     "this week (next 5 trading days)",
-    "month":    "this month (next 3-4 weeks)",
-}
-
-
 def get_horizon_instruction() -> str:
     """Return an instruction scoping predictions to the configured analysis horizon."""
-    from tradingagents.dataflows.config import get_config
-    horizon = get_config().get("analysis_horizon", "week")
-    label = _HORIZON_LABELS.get(horizon, f"the next {horizon}")
     return (
         f" Your predictions, price targets, and strategy recommendations must be "
-        f"explicitly scoped to **{label}**. "
+        f"explicitly scoped to **{_configured_horizon().scope}**. "
         f"State this timeframe clearly at the start of your Price Outlook section "
-        f"and in the CONCLUSION. Do not give generic multi-month forecasts unless "
-        f"the user's horizon is month."
+        f"and in the CONCLUSION. Do not give generic forecasts for "
+        f"other timeframes."
     )
 
 
@@ -125,7 +92,6 @@ def get_language_instruction() -> str:
     Only applied to user-facing agents (analysts, portfolio manager).
     Internal debate agents stay in English for reasoning quality.
     """
-    from tradingagents.dataflows.config import get_config
     lang = get_config().get("output_language", "English")
     if lang.strip().lower() == "english":
         return ""

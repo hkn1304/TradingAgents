@@ -174,7 +174,6 @@ def build_graph_config(job_config: dict) -> dict:
     cfg["quick_think_llm"] = job_config.get("quick_llm") or quick_default
     cfg["deep_think_llm"]  = job_config.get("deep_llm")  or deep_default
 
-    cfg["backend_url"]             = job_config.get("backend_url")
     cfg["output_language"]         = job_config.get("output_language", "English")
     cfg["analysis_horizon"]        = job_config.get("analysis_horizon", "week")
     cfg["google_thinking_level"]   = job_config.get("google_thinking_level")
