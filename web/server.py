@@ -101,6 +101,7 @@ from web.report_summarizer import get_or_build_summary, HORIZONS
 from web.mt5_broker import MT5Broker
 from web.execution_engine import ExecutionEngine
 from web.guardian import guardian_loop
+from web.signal_score import HORIZONS, scan_signal
 from web import auth
 from web.trades_db import (
     init_trades_db,
@@ -532,9 +533,7 @@ def portfolio_kalman(tickers: str, horizon: str = "1d"):
     horizon: 1h | 4h | 1d | 1w | 1m
     """
     import re
-    import numpy as np
     from datetime import datetime, timedelta
-    from web.kalman import compute_both
     from web.mt5_broker import _canonical_ticker
 
     # Accept broker-style names (SILVER â†’ XAGUSD, GOLD â†’ XAUUSD)
@@ -545,16 +544,8 @@ def portfolio_kalman(tickers: str, horizon: str = "1d"):
         if not re.match(r'^[A-Z0-9.\-=]{1,20}$', t):
             raise HTTPException(400, detail=f"Invalid ticker: {t}")
 
-    # horizon â†’ (OHLCVInterval, lookback_days, kalman_timeframe_key)
-    horizon_cfg = {
-        "1h": (OHLCVInterval.MIN_15, 5,   "15m"),
-        "4h": (OHLCVInterval.MIN_30, 14,  "30m"),
-        "1d": (OHLCVInterval.HOUR_1, 30,  "1h"),
-        "1w": (OHLCVInterval.HOUR_4, 60,  "4h"),
-        "1m": (OHLCVInterval.DAY_1,  180, "1d"),
-    }
-    iv, lookback_days, tf_key = horizon_cfg.get(horizon, horizon_cfg["1d"])
-    bar_label = tf_key
+    bar_label, lookback_days = HORIZONS.get(horizon, HORIZONS["1d"])
+    iv = OHLCVInterval(bar_label)
 
     provider   = get_market_provider()
     end_date   = (datetime.utcnow() + timedelta(days=1)).strftime("%Y-%m-%d")  # +1d: yfinance end is exclusive
@@ -568,123 +559,7 @@ def portfolio_kalman(tickers: str, horizon: str = "1d"):
                 results.append(_port_error(ticker, "Insufficient data"))
                 continue
 
-            both = compute_both(df, timeframe=tf_key)
-            rw   = both['rw']
-            cv   = both['cv']
-            n    = both['n_bars']
-            window = min(30, n)
-
-            # Normalise column names
-            df2 = df.copy()
-            if isinstance(df2.columns, __import__('pandas').MultiIndex):
-                df2.columns = [c[0].lower() for c in df2.columns]
-            else:
-                df2.columns = [c.lower() if isinstance(c, str) else str(c).lower() for c in df2.columns]
-
-            closes   = df2['close'].values.astype(float)[-window:]
-            k_line   = np.array(rw['kalman_line'])[-window:]
-            slope    = np.array(rw['slope'])[-window:]
-            velocity = np.array(cv['velocity'])[-window:] if cv['velocity'] else np.zeros(window)
-
-            buy_n = sell_n = neu_n = 0
-            for i in range(window):
-                is_buy  = closes[i] > k_line[i] and slope[i] > 0 and velocity[i] > 0
-                is_sell = closes[i] < k_line[i] and slope[i] < 0 and velocity[i] < 0
-                if is_buy:    buy_n  += 1
-                elif is_sell: sell_n += 1
-                else:         neu_n  += 1
-
-            buy_r  = buy_n  / window
-            sell_r = sell_n / window
-            neu_r  = neu_n  / window
-
-            direction_score = buy_r - sell_r
-            if abs(direction_score) < 0.10:
-                direction = "neutral"
-            elif direction_score > 0:
-                direction = "bullish"
-            else:
-                direction = "bearish"
-
-            # Effective model signals (cross > bias; CV prefers vel if recent)
-            rw_cross = rw.get('signal')
-            cv_cross = cv.get('signal')
-            cv_vel   = cv.get('vel_signal')
-            cv_vel_age = cv.get('vel_signal_age_bars')
-
-            def _eff(cross, bias):
-                if cross: return cross
-                return 'buy' if bias == 'bullish' else ('sell' if bias == 'bearish' else None)
-
-            rw_eff = _eff(rw_cross, rw['bias'])
-            cv_eff = (cv_vel if (cv_vel and cv_vel_age is not None and cv_vel_age < 15)
-                      else _eff(cv_cross, cv['bias']))
-            models_agree = bool(rw_eff and cv_eff and rw_eff == cv_eff)
-            # What direction do the models agree on (if they do)?
-            agreed_side = rw_eff if models_agree else None  # 'buy' | 'sell' | None
-
-            # Composite score (0â€“100)
-            score = max(buy_r, sell_r) * 50
-            # Agreement bonus only when models align WITH the bar-state direction
-            if models_agree and agreed_side == ('buy' if direction == 'bullish' else 'sell'):
-                score += 15
-            elif models_agree:
-                # Models agree but against the historical trend â€” mild penalty
-                score -= 5
-            if rw['regime'] == 'trending': score += 10
-            cross_age = rw.get('signal_age_bars')
-            if cross_age is not None and cross_age < 5: score += 10
-            z = rw['z_now']
-            if abs(z) < 1.5:  score += 10
-            if abs(z) > 2.5:  score -= 15
-            score = int(max(0, min(100, round(score))))
-
-            # Model signals take priority over bar-state direction when they agree
-            if agreed_side and score >= 40:
-                if agreed_side == 'buy':
-                    sig_label = "strong_buy" if score >= 65 else "buy"
-                else:
-                    sig_label = "strong_sell" if score >= 65 else "sell"
-            elif direction == "neutral" or score < 40:
-                sig_label = "neutral"
-            elif direction == "bullish":
-                sig_label = "buy"
-            else:
-                sig_label = "sell"
-
-            last_price = float(df2['close'].iloc[-1])
-
-            # ATR (14-period) for volatility warning
-            hi  = df2['high'].values.astype(float)
-            lo  = df2['low'].values.astype(float)
-            cl  = df2['close'].values.astype(float)
-            pc  = np.concatenate([[cl[0]], cl[:-1]])
-            tr  = np.maximum(hi - lo, np.maximum(np.abs(hi - pc), np.abs(lo - pc)))
-            atr_14  = float(np.mean(tr[-14:])) if len(tr) >= 14 else float(np.mean(tr))
-            atr_avg = float(np.mean(tr[-50:])) if len(tr) >= 14 else atr_14
-            atr_ratio = atr_14 / atr_avg if atr_avg > 0 else 1.0
-
-            results.append({
-                "ticker":           ticker,
-                "error":            None,
-                "price":            round(last_price, 4),
-                "signal":           sig_label,
-                "signal_strength":  score,
-                "direction":        direction,
-                "buy_ratio":        round(buy_r,  3),
-                "sell_ratio":       round(sell_r, 3),
-                "neutral_ratio":    round(neu_r,  3),
-                "rw_signal":        rw_eff,
-                "cv_signal":        cv_eff,
-                "models_agree":     models_agree,
-                "regime":           rw['regime'],
-                "z_now":            rw['z_now'],
-                "atr":              round(atr_14, 5),
-                "atr_ratio":        round(atr_ratio, 2),
-                "atr_high":         bool(atr_ratio > 1.5),
-                "sparkline_closes": closes.tolist(),
-                "sparkline_kalman": k_line.tolist(),
-            })
+            results.append({"ticker": ticker, "error": None, **scan_signal(df, bar_label)})
 
         except Exception as exc:
             logger.error(f"Portfolio Kalman error for {ticker}: {exc}")

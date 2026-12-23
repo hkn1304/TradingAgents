@@ -32,6 +32,16 @@ that fetches OHLCV must follow the same rule.
 - Never return MT5 passwords from an endpoint. `tests/test_trading_safety.py`
   covers these rules; keep it passing.
 
+### The signal has no proven edge
+- `web/signal_score.py` is the only place the score is computed; the scan and
+  `web/backtest.py` share it. Change the score there, then rerun
+  `uv run python scripts/backtest.py XAGUSD XAUUSD`.
+- Backtest of 2026-12-23 (score >= 65, default settings, spread included, no swap):
+  not passed on silver 15m/1h/4h/1d, gold 1h, EURUSD 1h, AAPL 1h. Gold 1h came
+  closest (+0.10 R +- 0.10). Higher scores did not do better than lower ones.
+- A change counts as an improvement only if it passes on data it was not tuned on.
+  Trying many variants and keeping the best one finds luck, not an edge.
+
 ## Conventions
 - `APP_PASSWORD` in `.env` (12+ characters) protects the whole app. Without it the
   app answers only to a browser on the same PC, so `trade.hmkh.uk` shows a notice.
